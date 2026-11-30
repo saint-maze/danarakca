@@ -11,12 +11,17 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400&family=JetBrains+Mono:wght@400&display=swap"
     rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=2.4">
+  <link rel="stylesheet" href="style.css?v=2.11">
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="tw-config.js?v=2.4"></script>
 </head>
 
-<body class="bg-obsidian text-chalk min-h-screen flex flex-col justify-between pb-8 overflow-x-hidden">
+<body data-pixel-bg="app" class="bg-obsidian text-chalk min-h-screen flex flex-col justify-between relative pb-8 overflow-x-hidden">
+
+  <div id="pixelBgStage" class="pixel-bg-stage is-app" aria-hidden="true">
+    <canvas id="pixelBgCanvas" class="pixel-bg-canvas" width="320" height="180"></canvas>
+    <div class="pixel-bg-scrim"></div>
+  </div>
 
   <!-- Mobile & Desktop Header -->
   <header class="hairline-b bg-obsidian relative z-40 px-4 sm:px-8 py-3.5">
@@ -33,6 +38,7 @@
         <span class="text-smoke text-[11px] font-mono truncate min-w-0" id="headerRoundInfo">Memuat...</span>
       </div>
       <div id="userHeaderBadge" class="hidden items-center gap-2 shrink-0">
+        <span id="playerHeaderAvatar" class="avatar-frame hidden sm:inline-flex" aria-hidden="true"></span>
         <span class="badge font-mono truncate max-w-[140px] hidden sm:inline-flex" id="badgeUserName">
           Tim
         </span>
@@ -45,7 +51,7 @@
   </header>
 
   <!-- Main Container -->
-  <main class="flex-grow w-full max-w-6xl mx-auto px-4 sm:px-8 py-6">
+  <main class="flex-grow w-full max-w-6xl mx-auto px-4 sm:px-8 py-6 relative z-10">
 
     <!-- Sync Error Banner -->
     <div id="playerSyncError" role="alert" aria-live="polite"
@@ -76,6 +82,15 @@
             <input type="text" id="inputName" required placeholder="Contoh: Tim Rajawali atau Sena" class="field" autocomplete="name" autofocus>
           </div>
 
+          <div>
+            <div class="flex items-center justify-between gap-2 mb-2">
+              <span id="avatarPickerLabel" class="meta">Maskot Tim (16x16)</span>
+              <span id="avatarPickerSelectedName" class="font-mono text-[11px] text-pulse">Banteng</span>
+            </div>
+            <div id="avatarPickerGrid" role="radiogroup" aria-labelledby="avatarPickerLabel"
+              class="grid grid-cols-4 gap-2"></div>
+          </div>
+
           <div class="pt-2">
             <button type="submit" id="btnLoginSubmit" class="btn-pill w-full">
               Masuk
@@ -95,7 +110,10 @@
         <!-- 1. Saldo & Status Card -->
         <div class="panel p-5 bg-carbon">
           <div class="flex items-center justify-between mb-2 gap-2">
-            <span class="text-caption text-ash truncate" id="displayTeamName">Nama Tim</span>
+            <div class="flex items-center gap-2.5 min-w-0">
+              <span id="playerCardAvatar" class="avatar-frame" aria-hidden="true"></span>
+              <span class="text-caption text-ash truncate" id="displayTeamName">Nama Tim</span>
+            </div>
             <span class="badge shrink-0" id="displayRank">
               Peringkat #--
             </span>
@@ -124,8 +142,11 @@
         <!-- 2. CURRENT ROUND CARD PREVIEW -->
         <div id="playerCardPreview" class="panel p-4 bg-carbon hidden card-in">
           <div class="flex items-center justify-between mb-2 gap-2">
-            <span class="badge" id="previewRound">Putaran 1</span>
-            <span class="meta text-[11px]" id="previewCategory">Kategori</span>
+            <span class="badge shrink-0" id="previewRound">Putaran 1</span>
+            <div class="flex items-center gap-1.5 min-w-0">
+              <span id="previewWeatherBadge" class="hidden inline-flex items-center shrink-0"></span>
+              <span class="meta text-[11px] truncate" id="previewCategory">Kategori</span>
+            </div>
           </div>
           <h3 class="text-heading-xs text-chalk mb-1.5 tracking-tight" id="previewTitle">Judul</h3>
           <p class="text-caption text-smoke leading-relaxed" id="previewNarration">Narasi...</p>
@@ -200,7 +221,10 @@
 
             <div class="panel p-3.5 sm:p-4 bg-obsidian rounded-card hairline">
               <div class="flex items-center justify-between mb-1">
-                <label for="rangeSukuk" class="text-sm text-chalk cursor-pointer">Sukuk / SBN</label>
+                <label for="rangeSukuk" class="inline-flex items-center gap-2 text-sm text-chalk cursor-pointer">
+                  <span data-asset-icon="sukuk" data-icon-size="16" class="inline-flex items-center shrink-0"></span>
+                  <span>Sukuk / SBN</span>
+                </label>
                 <span class="font-mono text-sm text-white tabular" id="valSukuk">20%</span>
               </div>
               <input type="range" id="rangeSukuk" aria-label="Alokasi Sukuk atau SBN dalam persen" min="0" max="100" step="1" value="20"
@@ -210,7 +234,10 @@
 
             <div class="panel p-3.5 sm:p-4 bg-obsidian rounded-card hairline">
               <div class="flex items-center justify-between mb-1">
-                <label for="rangeSaham" class="text-sm text-chalk cursor-pointer">Saham</label>
+                <label for="rangeSaham" class="inline-flex items-center gap-2 text-sm text-chalk cursor-pointer">
+                  <span data-asset-icon="saham" data-icon-size="16" class="inline-flex items-center shrink-0"></span>
+                  <span>Saham</span>
+                </label>
                 <span class="font-mono text-sm text-white tabular" id="valSaham">20%</span>
               </div>
               <input type="range" id="rangeSaham" aria-label="Alokasi Saham dalam persen" min="0" max="100" step="1" value="20"
@@ -220,7 +247,10 @@
 
             <div class="panel p-3.5 sm:p-4 bg-obsidian rounded-card hairline">
               <div class="flex items-center justify-between mb-1">
-                <label for="rangeRdpu" class="text-sm text-chalk cursor-pointer">RD Pasar Uang</label>
+                <label for="rangeRdpu" class="inline-flex items-center gap-2 text-sm text-chalk cursor-pointer">
+                  <span data-asset-icon="rdpu" data-icon-size="16" class="inline-flex items-center shrink-0"></span>
+                  <span>RD Pasar Uang</span>
+                </label>
                 <span class="font-mono text-sm text-white tabular" id="valRdpu">20%</span>
               </div>
               <input type="range" id="rangeRdpu" aria-label="Alokasi Reksa Dana Pasar Uang dalam persen" min="0" max="100" step="1" value="20"
@@ -230,7 +260,10 @@
 
             <div class="panel p-3.5 sm:p-4 bg-obsidian rounded-card hairline">
               <div class="flex items-center justify-between mb-1">
-                <label for="rangeEmas" class="text-sm text-chalk cursor-pointer">Emas</label>
+                <label for="rangeEmas" class="inline-flex items-center gap-2 text-sm text-chalk cursor-pointer">
+                  <span data-asset-icon="emas" data-icon-size="16" class="inline-flex items-center shrink-0"></span>
+                  <span>Emas</span>
+                </label>
                 <span class="font-mono text-sm text-white tabular" id="valEmas">20%</span>
               </div>
               <input type="range" id="rangeEmas" aria-label="Alokasi Emas dalam persen" min="0" max="100" step="1" value="20"
@@ -240,7 +273,10 @@
 
             <div class="panel p-3.5 sm:p-4 bg-obsidian rounded-card hairline">
               <div class="flex items-center justify-between mb-1">
-                <label for="rangeCampuran" class="text-sm text-chalk cursor-pointer">RD Campuran</label>
+                <label for="rangeCampuran" class="inline-flex items-center gap-2 text-sm text-chalk cursor-pointer">
+                  <span data-asset-icon="campuran" data-icon-size="16" class="inline-flex items-center shrink-0"></span>
+                  <span>RD Campuran</span>
+                </label>
                 <span class="font-mono text-sm text-white tabular" id="valCampuran">20%</span>
               </div>
               <input type="range" id="rangeCampuran" aria-label="Alokasi Reksa Dana Campuran dalam persen" min="0" max="100" step="1" value="20"
@@ -285,7 +321,10 @@
   <div id="toastContainerPlayer" aria-live="polite"
     class="fixed bottom-6 left-4 right-4 sm:left-auto sm:right-6 sm:max-w-sm z-50 flex flex-col gap-2 pointer-events-none"></div>
 
-  <script src="player.js?v=2.7"></script>
+  <script src="vendor/pixelfx-aurora.js?v=1.3" defer></script>
+  <script src="pixel-bg.js?v=1.5" defer></script>
+  <script src="pixel-sprites.js?v=1.1"></script>
+  <script src="player.js?v=3.0"></script>
 </body>
 
 </html>

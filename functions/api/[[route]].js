@@ -3,6 +3,21 @@ import { CONFIG } from '../data/config.js';
 
 const ADMIN_SALT = "danarakca_salt_2026";
 const cardsById = new Map(CARDS.map(c => [c.id, c]));
+const AVATAR_IDS = ['bull', 'bear', 'owl', 'shield', 'bolt', 'coin', 'eagle', 'rocket'];
+
+function sanitizeAvatar(raw, fallbackSeed = '') {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (AVATAR_IDS.includes(clean)) return clean;
+  if (fallbackSeed) {
+    let h = 2166136261;
+    for (let i = 0; i < fallbackSeed.length; i++) {
+      h ^= fallbackSeed.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return AVATAR_IDS[(h >>> 0) % AVATAR_IDS.length];
+  }
+  return AVATAR_IDS[0];
+}
 
 function getKV(env) {
   return env.DANARAKCA_KV || env.GAME_KV || env.KV || null;
@@ -106,11 +121,10 @@ function getEffectiveAllocation(participant, stage) {
 }
 
 function compareLeaderboard(a, b) {
-  const aHasAlloc = (a.allocations && Object.keys(a.allocations).length > 0) ? 0 : 1;
-  const bHasAlloc = (b.allocations && Object.keys(b.allocations).length > 0) ? 0 : 1;
-  return (b.current_value - a.current_value)
-    || ((a.max_drawdown || 0) - (b.max_drawdown || 0))
-    || (aHasAlloc - bHasAlloc)
+  const valDiff = Math.round((b.current_value || 0) * 1e6) - Math.round((a.current_value || 0) * 1e6);
+  const ddDiff = Math.round((a.max_drawdown || 0) * 1e6) - Math.round((b.max_drawdown || 0) * 1e6);
+  return valDiff
+    || ddDiff
     || ((a.joined_at || Number.MAX_SAFE_INTEGER) - (b.joined_at || Number.MAX_SAFE_INTEGER))
     || String(a.name || '').localeCompare(String(b.name || ''))
     || String(a.code || '').localeCompare(String(b.code || ''));
@@ -130,14 +144,16 @@ function getPublicState(state, config) {
   let tangguh = sorted.filter(p => (p.max_drawdown || 0) <= maxDdLimit).slice(0, 5);
   if (tangguh.length === 0 && sorted.length > 0) {
     tangguh = [...sorted].sort((a, b) =>
-      ((a.max_drawdown || 0) - (b.max_drawdown || 0))
-      || (b.current_value - a.current_value)
+      (Math.round((a.max_drawdown || 0) * 1e6) - Math.round((b.max_drawdown || 0) * 1e6))
+      || (Math.round((b.current_value || 0) * 1e6) - Math.round((a.current_value || 0) * 1e6))
+      || ((a.joined_at || Number.MAX_SAFE_INTEGER) - (b.joined_at || Number.MAX_SAFE_INTEGER))
       || String(a.name || '').localeCompare(String(b.name || ''))
       || String(a.code || '').localeCompare(String(b.code || ''))
     ).slice(0, 5);
   }
 
   return {
+    local_sse: false,
     status: state.status || 'WAITING_STAGE_1',
     current_round: state.current_round || 0,
     current_stage: state.current_stage || 1,
@@ -286,6 +302,7 @@ export async function onRequest(context) {
         state.participants[code] = {
           code,
           name,
+          avatar: sanitizeAvatar(body.avatar, code),
           joined_at: Date.now(),
           allocations: {},
           current_value: CONFIG.initial_capital,
@@ -297,6 +314,12 @@ export async function onRequest(context) {
         };
       } else {
         state.participants[code].name = name;
+        const cleanAv = String(body.avatar || '').trim().toLowerCase();
+        if (AVATAR_IDS.includes(cleanAv)) {
+          state.participants[code].avatar = cleanAv;
+        } else if (!state.participants[code].avatar) {
+          state.participants[code].avatar = sanitizeAvatar('', code);
+        }
       }
       await saveState(env, state);
       return jsonResponse({ success: true, data: state.participants[code] });
@@ -484,6 +507,7 @@ export async function onRequest(context) {
             preservedParts[code] = {
               code,
               name: p.name,
+              avatar: sanitizeAvatar(p.avatar, code),
               allocations: {},
               current_value: CONFIG.initial_capital,
               prev_value: CONFIG.initial_capital,
@@ -529,6 +553,8 @@ export async function onRequest(context) {
           state.participants[code] = {
             code,
             name: teamName,
+            avatar: AVATAR_IDS[(i - 1) % AVATAR_IDS.length],
+            joined_at: i,
             allocations,
             current_value: CONFIG.initial_capital,
             prev_value: CONFIG.initial_capital,

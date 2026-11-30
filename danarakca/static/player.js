@@ -24,6 +24,7 @@ const PRESETS = {
 };
 
 let currentUser = null;
+let selectedAvatar = 'bull';
 let gameState = null;
 let participantData = null;
 let lastLogoutTrigger = null;
@@ -69,9 +70,24 @@ const URGENT_LIVE_EVENTS = new Set([
   'MODE_CHANGED',
 ]);
 
+function parseRealtimeStreamEvent(rawStr) {
+  const parsed = JSON.parse(rawStr);
+  if (parsed && parsed.event === 'message' && parsed.message) {
+    const msg = typeof parsed.message === 'string' ? JSON.parse(parsed.message) : parsed.message;
+    return { msg, sentAt: parsed.time };
+  }
+  return { msg: parsed, sentAt: undefined };
+}
+
 // Treat external SSE events strictly as a wake-up signal to fetch authoritative server state
 function handleRealtimeEvent(msg, sentAtSec) {
-  if (!msg || !msg.event || isStaleRealtimeEvent(msg, sentAtSec)) return;
+  if (!msg || !msg.event || msg.event === 'ROSTER_UPDATED') return;
+  if (msg.event === 'READY') {
+    const curVer = (gameState && gameState.state_version) || 0;
+    const curRound = (gameState && gameState.current_round) || 0;
+    if ((Number(msg.state_version) || 0) <= curVer && (Number(msg.current_round) || 0) <= curRound) return;
+  }
+  if (isStaleRealtimeEvent(msg, sentAtSec)) return;
 
   if (msg.event === 'CARD_DRAWN' && navigator.vibrate) {
     try { navigator.vibrate([25, 40, 25]); } catch (e) {}
@@ -91,38 +107,54 @@ function handleRealtimeEvent(msg, sentAtSec) {
 
 let sseErrorCount = 0;
 let isSseActive = false;
+let playerSseMode = 'local';
 let lastSseAttemptAt = 0;
 
 function initRealtimeStream(channel) {
   const targetChannel = channel || (gameState && gameState.live_channel) || LIVE_CHANNEL;
-  if (liveEventSource && currentLiveChannel === targetChannel && liveEventSource.readyState !== EventSource.CLOSED) return;
+  const preferLocal = !(gameState && gameState.local_sse === false);
+  const targetMode = preferLocal ? 'local' : 'ntfy';
+  if (liveEventSource && playerSseMode === targetMode && (targetMode === 'local' || currentLiveChannel === targetChannel) && liveEventSource.readyState !== EventSource.CLOSED) return;
   if (liveEventSource) {
     try { liveEventSource.close(); } catch (e) {}
   }
   currentLiveChannel = targetChannel;
+  playerSseMode = targetMode;
   sseErrorCount = 0;
   isSseActive = false;
   lastSseAttemptAt = Date.now();
 
+  const streamUrl = targetMode === 'local'
+    ? '/api/events'
+    : `https://ntfy.sh/${targetChannel}/sse?since=now`;
+
+  const onStreamMsg = (e) => {
+    try {
+      const { msg, sentAt } = parseRealtimeStreamEvent(e.data);
+      if (!msg || !msg.event) return;
+      handleRealtimeEvent(msg, sentAt);
+    } catch (err) {
+      fetchStateAndParticipant({ urgent: true, bust: true });
+    }
+  };
+
   try {
-    liveEventSource = new EventSource(`https://ntfy.sh/${targetChannel}/sse?since=now`);
+    liveEventSource = new EventSource(streamUrl);
     liveEventSource.onopen = () => {
       sseErrorCount = 0;
       isSseActive = true;
     };
-    liveEventSource.onmessage = (e) => {
-      try {
-        const raw = JSON.parse(e.data);
-        if (raw.event !== 'message' || !raw.message) return;
-        const msg = typeof raw.message === 'string' ? JSON.parse(raw.message) : raw.message;
-        handleRealtimeEvent(msg, raw.time);
-      } catch (err) {
-        fetchStateAndParticipant({ urgent: true, bust: true });
-      }
-    };
+    liveEventSource.addEventListener('state', onStreamMsg);
+    liveEventSource.onmessage = onStreamMsg;
     liveEventSource.onerror = () => {
       sseErrorCount++;
       isSseActive = false;
+      if (playerSseMode === 'local' && gameState && gameState.local_sse === false) {
+        try { liveEventSource.close(); } catch (e) {}
+        liveEventSource = null;
+        initRealtimeStream(targetChannel);
+        return;
+      }
       if (liveEventSource && (liveEventSource.readyState === EventSource.CLOSED || sseErrorCount >= 2)) {
         try { liveEventSource.close(); } catch (e) {}
         liveEventSource = null;
@@ -157,12 +189,95 @@ function persistSavedAllocations() {
   } catch (e) {}
 }
 
+function selectAvatar(avatarId, shouldFocus = false) {
+  const sp = window.DanarakcaPixelSprites;
+  selectedAvatar = sp ? sp.sanitizeAvatarId(avatarId) : 'bull';
+  try {
+    localStorage.setItem('danarakca_avatar', selectedAvatar);
+  } catch (e) {}
+
+  const grid = document.getElementById('avatarPickerGrid');
+  if (grid) {
+    const btns = grid.querySelectorAll('[data-avatar-id]');
+    btns.forEach((btn) => {
+      const isSelected = btn.getAttribute('data-avatar-id') === selectedAvatar;
+      btn.setAttribute('aria-checked', isSelected ? 'true' : 'false');
+      btn.tabIndex = isSelected ? 0 : -1;
+      if (isSelected && shouldFocus) btn.focus();
+    });
+  }
+
+  const labelEl = document.getElementById('avatarPickerSelectedName');
+  if (labelEl && sp && sp.AVATARS[selectedAvatar]) {
+    const def = sp.AVATARS[selectedAvatar];
+    labelEl.textContent = `${def.label} · ${def.role}`;
+  }
+}
+
+function renderAvatarPicker() {
+  const grid = document.getElementById('avatarPickerGrid');
+  const sp = window.DanarakcaPixelSprites;
+  if (!grid || !sp) return;
+
+  if (!grid.dataset.initialized) {
+    const ids = sp.ALLOWED_AVATARS || [];
+    grid.innerHTML = ids.map((id) => {
+      const def = sp.AVATARS[id];
+      if (!def) return '';
+      return `
+        <button type="button" role="radio" aria-checked="false" tabindex="-1"
+          data-avatar-id="${id}" class="avatar-option" aria-label="Pilih maskot ${def.label} (${def.role})">
+          ${sp.renderAvatarSvg(id, '', 24)}
+          <span class="font-mono text-[10px] leading-none truncate max-w-full px-0.5">${def.label}</span>
+        </button>
+      `;
+    }).join('');
+
+    grid.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-avatar-id]');
+      if (btn) selectAvatar(btn.getAttribute('data-avatar-id'), false);
+    });
+
+    grid.addEventListener('keydown', (e) => {
+      const ids = sp.ALLOWED_AVATARS || [];
+      if (ids.length === 0) return;
+      const idx = Math.max(0, ids.indexOf(selectedAvatar));
+      let nextIdx = -1;
+      if (e.key === 'ArrowRight') nextIdx = (idx + 1) % ids.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + ids.length) % ids.length;
+      else if (e.key === 'ArrowDown') nextIdx = (idx + 4) % ids.length;
+      else if (e.key === 'ArrowUp') nextIdx = (idx - 4 + ids.length) % ids.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = ids.length - 1;
+      if (nextIdx !== -1) {
+        e.preventDefault();
+        selectAvatar(ids[nextIdx], true);
+      }
+    });
+    grid.dataset.initialized = '1';
+  }
+  selectAvatar(selectedAvatar, false);
+}
+
+function renderPlayerAvatarBadges() {
+  const sp = window.DanarakcaPixelSprites;
+  if (!sp) return;
+  const rawAv = (participantData && participantData.avatar) || (currentUser && currentUser.avatar) || selectedAvatar;
+  const seed = (currentUser && (currentUser.code || currentUser.name)) || '';
+  const svg20 = sp.renderAvatarSvg(rawAv, seed, 20);
+  const hdrEl = document.getElementById('playerHeaderAvatar');
+  const cardEl = document.getElementById('playerCardAvatar');
+  if (hdrEl && hdrEl.innerHTML !== svg20) hdrEl.innerHTML = svg20;
+  if (cardEl && cardEl.innerHTML !== svg20) cardEl.innerHTML = svg20;
+}
+
 function buildParticipantSync() {
   if (!currentUser) return null;
   const savedSess = parseInt(localStorage.getItem('danarakca_session_id') || '0', 10);
   return {
     code: currentUser.code,
     name: currentUser.name,
+    avatar: currentUser.avatar || selectedAvatar,
     session_id: gameState ? (gameState.session_id || savedSess) : savedSess,
     allocations: savedAllocations,
     alloc_ts: savedAllocTs
@@ -208,9 +323,12 @@ function initAuth() {
   const savedName = localStorage.getItem('danarakca_name');
   const savedCode = localStorage.getItem('danarakca_code');
   const savedToken = getPlayerToken();
+  const sp = window.DanarakcaPixelSprites;
+  const rawSavedAvatar = localStorage.getItem('danarakca_avatar') || '';
+  selectedAvatar = sp ? sp.sanitizeAvatarId(rawSavedAvatar, savedCode || savedName) : 'bull';
 
   if (savedName && savedToken) {
-    currentUser = { code: savedCode || savedName, name: savedName };
+    currentUser = { code: savedCode || savedName, name: savedName, avatar: selectedAvatar };
     showDashboard();
   } else {
     clearPlayerSession();
@@ -226,6 +344,7 @@ function showLogin() {
   const hdrInfo = document.getElementById('headerRoundInfo');
   if (hdrInfo) hdrInfo.innerText = 'Peserta';
   setPlayerSyncError(null);
+  renderAvatarPicker();
 }
 
 function showDashboard() {
@@ -240,6 +359,7 @@ function showDashboard() {
   const teamEl = document.getElementById('displayTeamName');
   if (teamEl) teamEl.innerText = currentUser.name;
 
+  renderPlayerAvatarBadges();
   syncPresetPressedState();
   fetchStateAndParticipant({ urgent: true });
 }
@@ -269,14 +389,19 @@ async function handleLogin(e) {
       },
       body: JSON.stringify({
         name: name,
+        avatar: selectedAvatar,
         participant_token: getPlayerToken()
       })
     });
     const json = await res.json();
     if (res.ok && json.success && json.data) {
       const p = json.data;
+      const sp = window.DanarakcaPixelSprites;
+      const resolvedAv = sp ? sp.sanitizeAvatarId(p.avatar || selectedAvatar, p.code || p.name) : selectedAvatar;
+      selectedAvatar = resolvedAv;
       localStorage.setItem('danarakca_code', p.code);
       localStorage.setItem('danarakca_name', p.name);
+      localStorage.setItem('danarakca_avatar', resolvedAv);
       if (json.participant_token) {
         localStorage.setItem('danarakca_player_token', json.participant_token);
       }
@@ -288,7 +413,7 @@ async function handleLogin(e) {
         savedAllocTs = (p.alloc_ts && typeof p.alloc_ts === 'object') ? { ...p.alloc_ts } : {};
         persistSavedAllocations();
       }
-      currentUser = { code: p.code, name: p.name };
+      currentUser = { code: p.code, name: p.name, avatar: resolvedAv };
       lastLoadedStage = null;
       setPlayerSyncError(null);
       showDashboard();
@@ -337,11 +462,13 @@ function confirmLogoutAction() {
 function clearPlayerSession() {
   localStorage.removeItem('danarakca_code');
   localStorage.removeItem('danarakca_name');
+  localStorage.removeItem('danarakca_avatar');
   localStorage.removeItem('danarakca_player_token');
   localStorage.removeItem('danarakca_allocations');
   localStorage.removeItem('danarakca_alloc_ts');
   localStorage.removeItem('danarakca_session_id');
   currentUser = null;
+  selectedAvatar = 'bull';
   gameState = null;
   participantData = null;
   savedAllocations = {};
@@ -414,7 +541,9 @@ function applyPlayerSyncResponse(newState, newParticipant, force = false) {
     localStorage.setItem('danarakca_session_id', String(newSess));
     gameState = newState;
 
-    if (newState.live_channel && newState.live_channel !== currentLiveChannel) {
+    if (newState.local_sse === false && playerSseMode === 'local') {
+      initRealtimeStream(newState.live_channel);
+    } else if (newState.live_channel && newState.live_channel !== currentLiveChannel) {
       initRealtimeStream(newState.live_channel);
     }
 
@@ -450,9 +579,14 @@ let syncInFlight = false;
 let syncSeq = 0;
 let latestAppliedSyncSeq = 0;
 let behindRetryTimeout = null;
+let pendingUrgentSyncOpts = null;
 
 async function fetchStateAndParticipant(opts = {}) {
-  if (!currentUser || submitInFlight) return;
+  if (!currentUser) return;
+  if (submitInFlight) {
+    if (opts.urgent) pendingUrgentSyncOpts = opts;
+    return;
+  }
   if (syncInFlight && !opts.urgent) return;
   if (behindRetryTimeout && opts.urgent) {
     clearTimeout(behindRetryTimeout);
@@ -503,7 +637,10 @@ async function fetchStateAndParticipant(opts = {}) {
       setPlayerSyncError(json.error || 'Gagal menyinkronkan data dengan server.');
       return;
     }
-    if (!json.data || submitInFlight) return;
+    if (!json.data || submitInFlight) {
+      if (submitInFlight && opts.urgent) pendingUrgentSyncOpts = opts;
+      return;
+    }
 
     const prevSavedSess = parseInt(localStorage.getItem('danarakca_session_id') || '0', 10);
     const activeSess = gameState ? (gameState.session_id || prevSavedSess) : prevSavedSess;
@@ -523,7 +660,7 @@ async function fetchStateAndParticipant(opts = {}) {
     if (opts.retryOnBehind && stillBehind && retryCount < 2) {
       behindRetryTimeout = setTimeout(() => {
         fetchStateAndParticipant({ ...opts, retryBtn: null, urgent: true, bust: true, retryCount: retryCount + 1 });
-      }, retryCount === 0 ? 300 : 600);
+      }, retryCount === 0 ? 150 : 300);
     }
   } catch (err) {
     if (!currentUser || currentUser.name !== sentName) return;
@@ -561,6 +698,13 @@ function updateHeaderRoundInfo() {
 
 function updateParticipantUI() {
   if (!participantData || !gameState) return;
+
+  if (participantData.avatar && (!currentUser || currentUser.avatar !== participantData.avatar)) {
+    selectedAvatar = participantData.avatar;
+    if (currentUser) currentUser.avatar = participantData.avatar;
+    try { localStorage.setItem('danarakca_avatar', participantData.avatar); } catch (e) {}
+  }
+  renderPlayerAvatarBadges();
 
   setElementText('displayTotalAsset', formatRupiah(participantData.current_value));
 
@@ -685,6 +829,10 @@ function updateCardPreview() {
   if (!preview) return;
   if (!gameState || !gameState.last_drawn_card || !gameState.last_drawn_card.card) {
     preview.classList.add('hidden');
+    if (window.DanarakcaPixelSprites) {
+      window.DanarakcaPixelSprites.hydrateWeatherBadgeEl(document.getElementById('previewWeatherBadge'), null);
+    }
+    if (window.DanarakcaPixelBg) window.DanarakcaPixelBg.setCategory(null);
     return;
   }
   const lastCard = gameState.last_drawn_card;
@@ -695,6 +843,10 @@ function updateCardPreview() {
   setElementText('previewCategory', card.category);
   setElementText('previewTitle', card.title);
   setElementText('previewNarration', card.narration);
+  if (window.DanarakcaPixelSprites) {
+    window.DanarakcaPixelSprites.hydrateWeatherBadgeEl(document.getElementById('previewWeatherBadge'), card, lastCard.returns, true);
+  }
+  if (window.DanarakcaPixelBg) window.DanarakcaPixelBg.setCategory(card.category);
 }
 
 function onSliderChange(asset, value) {
@@ -889,6 +1041,11 @@ async function handleAllocationSubmit(e) {
     submitInFlight = false;
     btn.innerText = 'Simpan Alokasi Tahap Ini';
     checkTotalSum();
+    if (pendingUrgentSyncOpts) {
+      const nextOpts = pendingUrgentSyncOpts;
+      pendingUrgentSyncOpts = null;
+      fetchStateAndParticipant(nextOpts);
+    }
   }
 }
 
@@ -896,12 +1053,12 @@ let playerPollTimeout = null;
 
 function schedulePlayerPoll() {
   if (playerPollTimeout) clearTimeout(playerPollTimeout);
-  const baseInterval = isSseActive ? 3000 : 1200;
-  const jitter = Math.floor(Math.random() * 400);
+  const baseInterval = isSseActive ? 4000 : 650;
+  const jitter = Math.floor(Math.random() * 250);
 
   playerPollTimeout = setTimeout(async () => {
     if (!document.hidden && currentUser) {
-      if ((!liveEventSource || liveEventSource.readyState === EventSource.CLOSED) && (Date.now() - lastSseAttemptAt) > 15000) {
+      if ((!liveEventSource || liveEventSource.readyState === EventSource.CLOSED) && (Date.now() - lastSseAttemptAt) > 8000) {
         initRealtimeStream();
       }
       await fetchStateAndParticipant();
@@ -911,6 +1068,9 @@ function schedulePlayerPoll() {
 }
 
 window.addEventListener('DOMContentLoaded', () => {
+  if (window.DanarakcaPixelSprites) {
+    window.DanarakcaPixelSprites.hydrateAssetIcons(document);
+  }
   initRealtimeStream();
   initAuth();
   schedulePlayerPoll();

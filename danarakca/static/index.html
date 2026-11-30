@@ -11,14 +11,18 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400&family=JetBrains+Mono:wght@400&display=swap"
     rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=2.4">
+  <link rel="stylesheet" href="style.css?v=2.11">
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="tw-config.js?v=2.4"></script>
 </head>
 
-<body class="bg-obsidian text-chalk min-h-screen flex flex-col justify-between relative overflow-x-hidden">
+<body data-pixel-bg="stars"
+  class="bg-obsidian text-chalk min-h-screen flex flex-col justify-between relative overflow-x-hidden">
 
-  <div class="fixed inset-0 dot-field pointer-events-none opacity-40" aria-hidden="true"></div>
+  <div id="pixelBgStage" class="pixel-bg-stage is-stars" aria-hidden="true">
+    <canvas id="pixelBgCanvas" class="pixel-bg-canvas" width="320" height="180"></canvas>
+    <div class="pixel-bg-scrim"></div>
+  </div>
 
   <header class="hairline-b bg-obsidian relative z-40">
     <div
@@ -54,12 +58,12 @@
 
         <div class="lg:col-span-7">
           <div class="meta mb-2.5 text-smoke">Simulasi Investasi Interaktif</div>
-          <h1
-            class="text-heading sm:text-heading-lg lg:text-display text-chalk mb-4 sm:mb-6">
+          <h1 class="text-heading sm:text-heading-lg lg:text-display text-chalk mb-4 sm:mb-6">
             Simulasi alokasi aset berbasis skenario pasar makro.
           </h1>
           <p class="text-smoke max-w-2xl mb-8 sm:mb-10 leading-relaxed text-sm sm:text-base">
-            Uji strategi portofolio Anda dalam berbagai kondisi ekonomi untuk memahami dinamika risiko dan imbal hasil secara edukatif.
+            Uji strategi portofolio Anda dalam berbagai kondisi ekonomi untuk memahami dinamika risiko dan imbal hasil
+            secara edukatif.
           </p>
 
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-6 pt-6 sm:pt-8 hairline-t max-w-2xl">
@@ -88,7 +92,8 @@
             <div class="meta mb-1.5">Akses Peserta</div>
             <h2 class="text-heading-sm text-chalk mb-2.5">Danarakca Peserta</h2>
             <p class="text-caption text-smoke mb-6 sm:mb-8 leading-relaxed">
-              Daftar menggunakan nama tim, susun alokasi aset terbaik, dan uji ketahanan portofolio menghadapi skenario pasar makro.
+              Daftar menggunakan nama tim, susun alokasi aset terbaik, dan uji ketahanan portofolio menghadapi skenario
+              pasar makro.
             </p>
             <div class="space-y-3">
               <a href="player.html" class="btn-pill w-full text-center">
@@ -112,10 +117,12 @@
       <div class="text-xs sm:text-caption leading-relaxed">
         Danarakca · Direktorat Jenderal Pengelolaan Pembiayaan dan Risiko - Kementerian Keuangan RI
       </div>
-      <div class="font-mono text-[11px] text-smoke shrink-0">Danarakca v1</div>
+      <div class="font-mono text-[11px] text-smoke shrink-0">liberty v@</div>
     </div>
   </footer>
 
+  <script src="vendor/pixelfx-aurora.js?v=1.3" defer></script>
+  <script src="pixel-bg.js?v=1.5" defer></script>
 </body>
 
 </html>

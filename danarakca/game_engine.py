@@ -14,16 +14,21 @@ from datetime import datetime
 class GameEngine:
     MAX_PARTICIPANTS = 1000
     ASSET_IDS = ('sukuk', 'saham', 'rdpu', 'emas', 'campuran')
+    AVATAR_IDS = ('bull', 'bear', 'owl', 'shield', 'bolt', 'coin', 'eagle', 'rocket')
     _DEFAULT_ALLOCATION = {a: 20.0 for a in ASSET_IDS}
 
     def __init__(self, data_dir=None):
         self.lock = threading.RLock()
         self._last_refresh_time = 0.0
+        self._last_file_sig = None
+        self._last_disk_snapshot = None
         self._mutation_seq = 0
         self._redis_read_failed = False
         self._public_view_cache = {}
         self._redis_write_queue = queue.Queue()
         self._redis_worker = None
+        self._subscribers_lock = threading.Lock()
+        self._live_subscribers = set()
         if data_dir is None:
             data_dir = os.path.join(os.path.dirname(__file__), 'data')
         self.data_dir = data_dir
@@ -70,17 +75,29 @@ class GameEngine:
         return cleaned[:60]
 
     @staticmethod
+    def sanitize_avatar(avatar, fallback_seed=''):
+        clean = str(avatar or '').strip().lower()
+        if clean in GameEngine.AVATAR_IDS:
+            return clean
+        seed = str(fallback_seed or '').strip()
+        if seed:
+            digest = int(hashlib.md5(seed.encode('utf-8')).hexdigest()[:8], 16)
+            return GameEngine.AVATAR_IDS[digest % len(GameEngine.AVATAR_IDS)]
+        return GameEngine.AVATAR_IDS[0]
+
+    @staticmethod
     def _safe_int(val, default=0):
         try:
             return int(val or 0)
         except (TypeError, ValueError):
             return default
 
-    def _new_participant(self, code, name, joined_at, token_nonce=None, allocations=None, alloc_ts=None, rank=1):
+    def _new_participant(self, code, name, joined_at, token_nonce=None, allocations=None, alloc_ts=None, rank=1, avatar=None):
         initial_cap = self.config['initial_capital']
         return {
             'code': code,
             'name': name,
+            'avatar': self.sanitize_avatar(avatar, fallback_seed=code or name),
             'joined_at': joined_at,
             'token_nonce': token_nonce or secrets.token_hex(8),
             'allocations': allocations if allocations is not None else {},
@@ -108,7 +125,6 @@ class GameEngine:
         return (
             -round(p.get('current_value', 0.0), 6),
             round(p.get('max_drawdown', 0.0), 6),
-            0 if p.get('allocations') else 1,
             int(p.get('joined_at', 0) or 0) or (1 << 62),
             p.get('name', '').lower(),
             p.get('code', '')
@@ -154,6 +170,7 @@ class GameEngine:
         out = {
             'code': p['code'],
             'name': p['name'],
+            'avatar': GameEngine.sanitize_avatar(p.get('avatar'), fallback_seed=p.get('code', '')),
             'joined_at': p.get('joined_at', 0),
             'allocations': {k: dict(v) for k, v in allocs.items()} if isinstance(allocs, dict) else {},
             'alloc_ts': dict(alloc_ts) if isinstance(alloc_ts, dict) else {},
@@ -198,18 +215,66 @@ class GameEngine:
             payload.update(data)
         return payload
 
+    def register_live_subscriber(self):
+        q = queue.Queue(maxsize=32)
+        with self._subscribers_lock:
+            self._live_subscribers.add(q)
+        return q
+
+    def unregister_live_subscriber(self, q):
+        with self._subscribers_lock:
+            self._live_subscribers.discard(q)
+
+    def _enqueue_sse_bytes(self, frame_bytes):
+        with self._subscribers_lock:
+            subscribers = list(self._live_subscribers)
+        for q in subscribers:
+            try:
+                q.put_nowait(frame_bytes)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(frame_bytes)
+                except queue.Full:
+                    pass
+
+    def notify_local_subscribers(self, event_type, data=None, prebuilt_payload=None):
+        if prebuilt_payload is not None:
+            payload = prebuilt_payload
+        else:
+            with self.lock:
+                payload = self._build_live_payload_locked(event_type, data=data)
+        body_str = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+        frame_bytes = f"event: state\ndata: {body_str}\n\n".encode('utf-8')
+        self._enqueue_sse_bytes(frame_bytes)
+        return body_str
+
     def _publish_live_event(self, event_type, data=None, prebuilt_payload=None):
-        """Broadcasts real-time events to connected participant phones outside self.lock."""
+        """Broadcasts real-time events to connected clients outside self.lock."""
         if prebuilt_payload is not None:
             payload = prebuilt_payload
         else:
             with self.lock:
                 payload = self._build_live_payload_locked(event_type, data=data)
 
+        body_str = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+        self._enqueue_sse_bytes(f"event: state\ndata: {body_str}\n\n".encode('utf-8'))
+
+        use_remote_relay = (
+            os.environ.get('VERCEL') == '1'
+            or bool(self.redis_url and self.redis_token)
+            or os.environ.get('DANARAKCA_ENABLE_NTFY') == '1'
+        )
+        if not use_remote_relay:
+            return
+
         def _send():
             import urllib.request
             try:
-                body = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+                body = body_str.encode('utf-8')
                 req = urllib.request.Request(
                     f"https://ntfy.sh/{self.LIVE_CHANNEL}",
                     data=body,
@@ -269,12 +334,14 @@ class GameEngine:
             det_code = self.make_participant_code(name)
             inc_joined = self._safe_int(p_meta.get('joined_at'))
             inc_nonce = str(p_meta.get('token_nonce', '') or '')
+            inc_avatar = p_meta.get('avatar')
             if det_code not in participants:
                 participants[det_code] = self._new_participant(
                     det_code,
                     name,
                     joined_at=inc_joined or self._next_join_seq(),
                     token_nonce=inc_nonce,
+                    avatar=inc_avatar,
                 )
                 changed = True
             else:
@@ -282,6 +349,10 @@ class GameEngine:
                     changed = True
                 if inc_nonce and not participants[det_code].get('token_nonce'):
                     participants[det_code]['token_nonce'] = inc_nonce
+                clean_inc_av = str(inc_avatar or '').strip().lower()
+                if clean_inc_av in self.AVATAR_IDS and not participants[det_code].get('avatar'):
+                    participants[det_code]['avatar'] = clean_inc_av
+                    changed = True
             if self._merge_participant_allocations(
                 participants[det_code],
                 p_meta.get('allocations'),
@@ -377,6 +448,7 @@ class GameEngine:
                 'roster_epoch': cur_epoch,
                 'code': code,
                 'name': p.get('name', ''),
+                'avatar': p.get('avatar', ''),
                 'joined_at': self._safe_int(p.get('joined_at')),
                 'token_nonce': p.get('token_nonce', ''),
                 'allocations': p.get('allocations', {}),
@@ -453,10 +525,47 @@ class GameEngine:
                 changed = True
         return changed
 
+    def _get_state_file_sig(self):
+        try:
+            st = os.stat(self.state_file)
+            if st.st_ino:
+                return (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            pass
+        return None
+
+    def _current_mem_snapshot_locked(self):
+        st = getattr(self, 'state', None)
+        if not isinstance(st, dict):
+            return None
+        return (
+            self._mutation_seq,
+            st.get('session_id'),
+            st.get('state_version'),
+            len(st.get('participants', {})),
+        )
+
+    def _record_disk_snapshot_locked(self, disk_sig=None):
+        sig = disk_sig if disk_sig is not None else self._get_state_file_sig()
+        self._last_file_sig = sig
+        self._last_disk_snapshot = (sig, self._current_mem_snapshot_locked()) if sig is not None else None
+
     def refresh_state(self, force=False, min_version=0, min_round=0, min_session=0):
         with self.lock:
             now = time.time()
             has_state = hasattr(self, 'state') and isinstance(self.state, dict)
+            has_redis = bool(self.redis_url and self.redis_token)
+            cur_disk_sig = None if has_redis else self._get_state_file_sig()
+
+            if (
+                has_state
+                and not has_redis
+                and cur_disk_sig is not None
+                and self._last_disk_snapshot == (cur_disk_sig, self._current_mem_snapshot_locked())
+            ):
+                self._last_refresh_time = now
+                return True
+
             if not force and has_state:
                 cur_ver = int(self.state.get('state_version', 0))
                 cur_rnd = int(self.state.get('current_round', 0))
@@ -472,7 +581,7 @@ class GameEngine:
             self._redis_read_failed = False
             loaded = None
 
-            if self.redis_url and self.redis_token:
+            if has_redis:
                 redis_state, read_failed = self._load_from_redis()
                 self._redis_read_failed = read_failed
                 if isinstance(redis_state, dict):
@@ -484,6 +593,7 @@ class GameEngine:
                         file_state = json.load(f)
                     if isinstance(file_state, dict):
                         loaded = file_state
+                    cur_disk_sig = self._get_state_file_sig()
                 except Exception:
                     pass
 
@@ -498,6 +608,8 @@ class GameEngine:
                 if roster_merged:
                     self._rebuild_simulation()
                 self._public_view_cache.clear()
+                if not has_redis:
+                    self._record_disk_snapshot_locked(cur_disk_sig)
                 return True
 
             if not has_state:
@@ -578,6 +690,8 @@ class GameEngine:
                     self.state['status'] = 'GAME_FINISHED'
 
             self._public_view_cache.clear()
+            if not has_redis and not need_rebuild:
+                self._record_disk_snapshot_locked(cur_disk_sig)
             return True
 
     def load_or_init_state(self):
@@ -610,6 +724,7 @@ class GameEngine:
                     f.write(state_json)
                     f.flush()
                 os.replace(tmp_file, self.state_file)
+                self._record_disk_snapshot_locked()
             except Exception:
                 try:
                     if os.path.exists(tmp_file):
@@ -659,6 +774,7 @@ class GameEngine:
                         p['name'],
                         joined_at=self._safe_int(p.get('joined_at')) or idx,
                         token_nonce=p.get('token_nonce'),
+                        avatar=p.get('avatar'),
                     )
 
             self.state = {
@@ -753,20 +869,8 @@ class GameEngine:
                 'rank': 1
             }]
 
-        # Rank at round 0: prioritize active allocations and first-come registration order (joined_at)
-        sorted_codes = sorted(
-            self.state.get('participants', {}).keys(),
-            key=lambda c: (
-                0 if self.state['participants'][c].get('allocations') else 1,
-                self._safe_int(self.state['participants'][c].get('joined_at')) or (1 << 62),
-                self.state['participants'][c]['name'].lower(),
-                c
-            )
-        )
-        for rank, code in enumerate(sorted_codes, start=1):
-            self.state['participants'][code]['current_rank'] = rank
-            self.state['participants'][code]['prev_rank'] = rank
-            self.state['participants'][code]['history'][0]['rank'] = rank
+        # Rank at round 0 strictly by registration order (never reshuffle on allocation edits)
+        self._assign_ranks_at_round(0, is_latest=True, is_prev=True)
 
         new_drawn_cards = []
         for idx, card_id in enumerate(valid_card_ids):
@@ -861,6 +965,7 @@ class GameEngine:
                         det_code,
                         name,
                         joined_at=inc_joined or self._next_join_seq(),
+                        avatar=p_data.get('avatar'),
                     )
                     p_dirty = True
                 elif self._merge_joined_at(self.state['participants'][det_code], inc_joined):
@@ -887,6 +992,7 @@ class GameEngine:
         p_sess = int(participant_sync.get('_token_session_id') or participant_sync.get('session_id') or 0)
         token_nonce = str(participant_sync.get('_token_nonce', '') or '')
         token_joined = self._safe_int(participant_sync.get('_token_joined_at'))
+        token_avatar = str(participant_sync.get('_token_avatar') or participant_sync.get('avatar') or '').strip().lower()
         name = self.sanitize_name(participant_sync.get('_token_name') or participant_sync['name'])
         if not name or not token_nonce:
             return False
@@ -928,6 +1034,7 @@ class GameEngine:
                 name,
                 joined_at=token_joined or self._next_join_seq(),
                 token_nonce=token_nonce,
+                avatar=token_avatar,
             )
             p_changed = True
             is_new_p = True
@@ -1052,7 +1159,7 @@ class GameEngine:
             }
             return curr_stage, lb, alloc_map
 
-    def register_participant(self, name, code=None, token_payload=None, allow_existing=False, include_history=True, require_token_session=False):
+    def register_participant(self, name, code=None, token_payload=None, allow_existing=False, include_history=True, require_token_session=False, avatar=None):
         with self.lock:
             name = self.sanitize_name(name)
             if not name:
@@ -1073,6 +1180,11 @@ class GameEngine:
                 if isinstance(token_payload, dict) and token_payload.get('c') == existing_p.get('code'):
                     stored_nonce = existing_p.get('token_nonce')
                     if stored_nonce and token_payload.get('k') == stored_nonce:
+                        clean_av = str(avatar or '').strip().lower()
+                        if clean_av in self.AVATAR_IDS and existing_p.get('avatar') != clean_av:
+                            existing_p['avatar'] = clean_av
+                            self._public_view_cache.clear()
+                            self.save_state(use_wall_clock=False, dirty_codes=(existing_p['code'],))
                         return self._public_participant(existing_p, include_history=include_history)
                 raise PermissionError("Nama tim sudah terdaftar di sesi ini. Gunakan nama lain.")
 
@@ -1100,9 +1212,11 @@ class GameEngine:
 
             token_nonce = ''
             token_joined = 0
+            token_av = ''
             if token_matches_session:
                 token_nonce = str(token_payload.get('k', '') or '')
                 token_joined = self._safe_int(token_payload.get('j'))
+                token_av = str(token_payload.get('av', '') or '')
 
             self.state['participants'][det_code] = self._new_participant(
                 det_code,
@@ -1110,6 +1224,7 @@ class GameEngine:
                 joined_at=token_joined or self._next_join_seq(),
                 token_nonce=token_nonce,
                 rank=len(self.state['participants']) + 1,
+                avatar=avatar or token_av,
             )
 
             if not self._recalculate_single_participant(det_code, start_stage=1):
@@ -1145,6 +1260,7 @@ class GameEngine:
                         token_payload=token_payload,
                         include_history=False,
                         require_token_session=True,
+                        avatar=token_payload.get('av'),
                     )
                 except PermissionError:
                     return _expired()
@@ -1159,6 +1275,7 @@ class GameEngine:
                     p['name'],
                     p.get('joined_at', 0),
                     self.get_participant_nonce(p['code']),
+                    p.get('avatar', ''),
                 )
             return {
                 'session_expired': False,
@@ -1167,10 +1284,10 @@ class GameEngine:
                 'token_meta': token_meta,
             }
 
-    def register_and_snapshot(self, name, token_payload=None):
+    def register_and_snapshot(self, name, token_payload=None, avatar=None):
         """Registers or re-attaches participant and returns atomic snapshot + token metadata."""
         with self.lock:
-            p = self.register_participant(name=name, token_payload=token_payload, include_history=False)
+            p = self.register_participant(name=name, token_payload=token_payload, include_history=False, avatar=avatar)
             pub_state = self.get_public_state(view='player')
             token_meta = (
                 pub_state['session_id'],
@@ -1178,6 +1295,7 @@ class GameEngine:
                 p['name'],
                 p.get('joined_at', 0),
                 self.get_participant_nonce(p['code']),
+                p.get('avatar', ''),
             )
             return p, pub_state, token_meta
 
@@ -1205,6 +1323,7 @@ class GameEngine:
                     token_payload=token_payload,
                     include_history=False,
                     require_token_session=True,
+                    avatar=token_payload.get('av'),
                 )
                 p = self.state['participants'].get(self.make_participant_code(reg_name))
                 if not p:
@@ -1406,7 +1525,6 @@ class GameEngine:
             def _round0_key(c):
                 p = participants[c]
                 return (
-                    0 if p.get('allocations') else 1,
                     self._safe_int(p.get('joined_at')) or (1 << 62),
                     p.get('name', '').lower(),
                     c,
@@ -1425,7 +1543,6 @@ class GameEngine:
                 return (
                     -round(val, 6),
                     round(cum_dd, 6),
-                    0 if p.get('allocations') else 1,
                     self._safe_int(p.get('joined_at')) or (1 << 62),
                     p.get('name', '').lower(),
                     c,
@@ -1463,13 +1580,8 @@ class GameEngine:
             self._assign_ranks_at_round(0, is_latest=True, is_prev=True)
             return True
 
-        # Stage allocation changes before any card in that stage is drawn cannot alter prior histories
-        # or ranks, except when a previously allocation-less participant flips the rank tiebreaker.
+        # Stage allocation changes before any card in that stage is drawn cannot alter prior histories or ranks.
         if cur_round < stage_start_round:
-            has_prior_alloc = any(int(s) < start_stage for s in p.get('allocations', {}) if str(s).isdigit())
-            if not has_prior_alloc:
-                self._assign_ranks_at_round(cur_round - 1, is_latest=False, is_prev=True)
-                self._assign_ranks_at_round(cur_round, is_latest=True, is_prev=False)
             return True
 
         # Fall back cleanly if any drawn_cards entry lacks stage_factors or participant history is misaligned
@@ -1550,7 +1662,6 @@ class GameEngine:
                 key=lambda p: (
                     round(p.get('max_drawdown', 1.0), 6),
                     -round(p.get('current_value', 0.0), 6),
-                    0 if p.get('allocations') else 1,
                     self._safe_int(p.get('joined_at')) or (1 << 62),
                     p.get('name', '').lower(),
                     p.get('code', '')
@@ -1604,6 +1715,7 @@ class GameEngine:
                     allocations=allocations,
                     alloc_ts={k: 1 for k in allocations},
                     rank=i,
+                    avatar=self.AVATAR_IDS[(i - 1) % len(self.AVATAR_IDS)],
                 )
 
             self.state['roster_epoch'] = int(self.state.get('roster_epoch', 0)) + 1
@@ -1631,6 +1743,7 @@ class GameEngine:
             self.state.get('message', ''),
             len(drawn_cards),
             max_dd_award,
+            os.environ.get('VERCEL') != '1',
         )
         cached = self._public_view_cache.get(view)
         if cached is not None and cached[0] == cache_key:
@@ -1657,6 +1770,7 @@ class GameEngine:
             'state_version': self.state.get('state_version', 1),
             'roster_epoch': self.state.get('roster_epoch', 0),
             'live_channel': self.LIVE_CHANNEL,
+            'local_sse': os.environ.get('VERCEL') != '1',
             'preserve_participants_on_reset': self.state.get('preserve_participants_on_reset', False),
             'status': self.state.get('status', 'WAITING_STAGE_1'),
             'current_round': self.state.get('current_round', 0),
@@ -1697,6 +1811,7 @@ class GameEngine:
                 code: {
                     'code': p['code'],
                     'name': p['name'],
+                    'avatar': self.sanitize_avatar(p.get('avatar'), fallback_seed=code),
                     'joined_at': int(p.get('joined_at', 0) or 0),
                     'allocations': {k: dict(v) for k, v in p.get('allocations', {}).items()},
                     'alloc_ts': dict(p.get('alloc_ts', {}))

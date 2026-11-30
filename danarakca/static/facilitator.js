@@ -32,31 +32,76 @@ function broadcastLivePush(eventType, payload = {}) {
 }
 
 let facilitatorSseActive = false;
+let facilitatorSseMode = 'local';
 let facilitatorSseErrors = 0;
 let lastFacSseAttemptAt = 0;
+let rosterRefreshTimer = null;
+
+function parseFacilitatorStreamEvent(rawStr) {
+  const parsed = JSON.parse(rawStr);
+  if (parsed && parsed.event === 'message' && parsed.message) {
+    return typeof parsed.message === 'string' ? JSON.parse(parsed.message) : parsed.message;
+  }
+  return parsed;
+}
+
+function onFacilitatorStreamMessage(e) {
+  try {
+    const msg = parseFacilitatorStreamEvent(e.data);
+    if (!msg || !msg.event) return;
+    if (msg.event === 'READY') {
+      const curVer = (gameState && gameState.state_version) || 0;
+      const curRound = (gameState && gameState.current_round) || 0;
+      if ((Number(msg.state_version) || 0) <= curVer && (Number(msg.current_round) || 0) <= curRound) return;
+    }
+    if (msg.event === 'ROSTER_UPDATED') {
+      if (rosterRefreshTimer) clearTimeout(rosterRefreshTimer);
+      rosterRefreshTimer = setTimeout(() => {
+        rosterRefreshTimer = null;
+        fetchState(true);
+      }, 120);
+      return;
+    }
+    fetchState(true);
+  } catch (err) {
+    fetchState(true);
+  }
+}
 
 function initFacilitatorRealtimeStream() {
   const channel = (gameState && gameState.live_channel) || LIVE_CHANNEL;
-  if (facilitatorEventSource && facilitatorEventSource.readyState !== EventSource.CLOSED) return;
+  const preferLocal = !(gameState && gameState.local_sse === false);
+  const targetMode = preferLocal ? 'local' : 'ntfy';
+  if (facilitatorEventSource && facilitatorSseMode === targetMode && facilitatorEventSource.readyState !== EventSource.CLOSED) return;
   if (facilitatorEventSource) {
     try { facilitatorEventSource.close(); } catch (e) {}
   }
+  facilitatorSseMode = targetMode;
   facilitatorSseActive = false;
   facilitatorSseErrors = 0;
   lastFacSseAttemptAt = Date.now();
 
+  const streamUrl = targetMode === 'local'
+    ? '/api/events'
+    : `https://ntfy.sh/${channel}/sse?since=now`;
+
   try {
-    facilitatorEventSource = new EventSource(`https://ntfy.sh/${channel}/sse?since=now`);
+    facilitatorEventSource = new EventSource(streamUrl);
     facilitatorEventSource.onopen = () => {
       facilitatorSseActive = true;
       facilitatorSseErrors = 0;
     };
-    facilitatorEventSource.onmessage = () => {
-      fetchState(true);
-    };
+    facilitatorEventSource.addEventListener('state', onFacilitatorStreamMessage);
+    facilitatorEventSource.onmessage = onFacilitatorStreamMessage;
     facilitatorEventSource.onerror = () => {
       facilitatorSseErrors++;
       facilitatorSseActive = false;
+      if (facilitatorSseMode === 'local' && gameState && gameState.local_sse === false) {
+        try { facilitatorEventSource.close(); } catch (e) {}
+        facilitatorEventSource = null;
+        initFacilitatorRealtimeStream();
+        return;
+      }
       if (facilitatorEventSource && (facilitatorEventSource.readyState === EventSource.CLOSED || facilitatorSseErrors >= 2)) {
         try { facilitatorEventSource.close(); } catch (e) {}
         facilitatorEventSource = null;
@@ -518,7 +563,15 @@ function applyIncomingState(newState, force = false) {
   }
   gameState = newState;
   setSyncError(null);
+  if (gameState.local_sse === false && facilitatorSseMode === 'local') {
+    initFacilitatorRealtimeStream();
+  }
   renderUI();
+}
+
+function getClientSyncForRequest() {
+  if (gameState && gameState.local_sse) return null;
+  return buildClientSync();
 }
 
 async function fetchState(urgent = false) {
@@ -528,13 +581,14 @@ async function fetchState(urgent = false) {
   facFetchInFlight = true;
   try {
     localStorage.removeItem('danarakca_facilitator_sync');
+    const syncBody = getClientSyncForRequest();
     const res = await fetch('/api/state/sync', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-Admin-Token': getAdminToken()
       },
-      body: JSON.stringify({ client_sync: buildClientSync() })
+      body: JSON.stringify(syncBody ? { client_sync: syncBody } : {})
     });
     const json = await res.json();
     if (actionInFlight || mySeq < latestFacSeq) return;
@@ -656,10 +710,18 @@ function renderUI() {
       const baseRet = assets.find(a => a.id === id)?.base_return || 0;
       setImpactUI(domKey, ret[id], baseRet, c[`return_${id}`]);
     }
+    if (window.DanarakcaPixelSprites) {
+      window.DanarakcaPixelSprites.hydrateWeatherBadgeEl(document.getElementById('cardWeatherBadge'), c, ret, false);
+    }
+    if (window.DanarakcaPixelBg) window.DanarakcaPixelBg.setCategory(c.category);
   } else {
     placeholder.classList.remove('hidden');
     cardContent.classList.add('hidden');
     cardContent.classList.remove('flex');
+    if (window.DanarakcaPixelSprites) {
+      window.DanarakcaPixelSprites.hydrateWeatherBadgeEl(document.getElementById('cardWeatherBadge'), null);
+    }
+    if (window.DanarakcaPixelBg) window.DanarakcaPixelBg.setCategory(null);
   }
 
   renderRecentCards();
@@ -747,8 +809,17 @@ function renderLeaderboard() {
 
   if (list.length === 0 && gameState.participants_sync && Object.keys(gameState.participants_sync).length > 0) {
     const initial = (gameState.config && gameState.config.initial_capital) || 100000000;
-    list = Object.values(gameState.participants_sync).map((p, idx) => ({
+    const sortedFallback = Object.values(gameState.participants_sync).slice().sort((a, b) => {
+      const ja = Number(a.joined_at || 0) || Number.MAX_SAFE_INTEGER;
+      const jb = Number(b.joined_at || 0) || Number.MAX_SAFE_INTEGER;
+      return (ja - jb)
+        || String(a.name || '').localeCompare(String(b.name || ''))
+        || String(a.code || '').localeCompare(String(b.code || ''));
+    });
+    list = sortedFallback.map((p, idx) => ({
+      code: p.code,
       name: p.name || 'Peserta',
+      avatar: p.avatar,
       current_value: initial,
       prev_rank: idx + 1,
       current_rank: idx + 1,
@@ -770,10 +841,11 @@ function renderLeaderboard() {
     return;
   }
 
-  const lbHash = `${currentTab}:${gameState.session_id}:${gameState.current_round}:${list.map(p => `${p.code || p.name}:${Math.round(p.current_value || 0)}:${p.current_rank}:${p.prev_rank}`).join('|')}`;
+  const lbHash = `${currentTab}:${gameState.session_id}:${gameState.current_round}:${list.map(p => `${p.code || p.name}:${p.avatar || ''}:${Math.round(p.current_value || 0)}:${p.current_rank}:${p.prev_rank}`).join('|')}`;
   if (lbHash === lastLeaderboardHash) return;
   lastLeaderboardHash = lbHash;
 
+  const sp = window.DanarakcaPixelSprites;
   tbody.innerHTML = list.map((p, idx) => {
     if (!p) return '';
     const rankNum = idx + 1;
@@ -795,13 +867,18 @@ function renderLeaderboard() {
     const returnColor = currentVal >= initial ? 'text-pulse' : 'text-loss';
     const mdd = p.max_drawdown != null ? p.max_drawdown : 0.0;
     const mddPct = (mdd * 100).toFixed(1).replace('.', ',') + '%';
+    const rankBadge = sp ? sp.renderLeaderboardBadgeHtml(rankNum, currentTab) : rankNum;
+    const avatarHtml = sp ? sp.renderAvatarBadgeHtml(p.avatar, p.code || p.name, 20) : '';
 
     return `
       <tr class="hover:bg-carbon transition-colors">
-        <td class="py-2.5 px-1 text-center font-mono text-ash">${rankNum}</td>
+        <td class="py-2.5 px-1 text-center font-mono text-ash">${rankBadge}</td>
         <td class="py-2.5 px-1 text-center">${deltaHtml}</td>
         <td class="py-2.5 px-2">
-          <div class="text-chalk truncate max-w-[150px] sm:max-w-none">${escapeHtml(p.name || 'Peserta')}</div>
+          <div class="flex items-center gap-2 min-w-0">
+            ${avatarHtml}
+            <span class="text-chalk truncate max-w-[135px] sm:max-w-none">${escapeHtml(p.name || 'Peserta')}</span>
+          </div>
         </td>
         <td class="py-2.5 px-2 text-right font-mono text-chalk">${formatRupiah(currentVal)}</td>
         <td class="py-2.5 px-1 text-right font-mono ${returnColor}">${returnSign}</td>
@@ -908,14 +985,20 @@ async function postFacilitatorAction(url, payload, fallbackError, { delayUnlockM
 async function drawCard() {
   if (drawCooldown || actionInFlight) return;
   drawCooldown = true;
+  setElementText('btnDrawCardText', 'Mengocok...');
 
+  const clientSync = getClientSyncForRequest();
+  const payload = clientSync ? { client_sync: clientSync } : {};
   const json = await postFacilitatorAction(
     '/api/facilitator/draw-card',
-    { client_sync: buildClientSync() },
+    payload,
     'Gagal mengocok kartu',
-    { delayUnlockMs: 250 }
+    { delayUnlockMs: 120 }
   );
-  if (!json) return;
+  if (!json) {
+    if (gameState) renderUI();
+    return;
+  }
 
   applyIncomingState(json.state, true);
   broadcastLivePush('CARD_DRAWN', {
@@ -933,9 +1016,11 @@ async function drawCard() {
 async function toggleStageInput() {
   if (actionInFlight) return;
   const targetOpen = gameState ? !gameState.stage_input_open : false;
+  const clientSync = getClientSyncForRequest();
+  const payload = clientSync ? { open: targetOpen, client_sync: clientSync } : { open: targetOpen };
   const json = await postFacilitatorAction(
     '/api/facilitator/toggle-input',
-    { open: targetOpen, client_sync: buildClientSync() },
+    payload,
     'Gagal mengubah status alokasi'
   );
   if (!json) return;
@@ -964,9 +1049,10 @@ async function advanceStage() {
   });
   if (!res.confirmed) return;
 
+  const clientSync = getClientSyncForRequest();
   const json = await postFacilitatorAction(
     '/api/facilitator/next-stage',
-    { client_sync: buildClientSync() },
+    clientSync ? { client_sync: clientSync } : {},
     'Gagal memajukan tahap'
   );
   if (!json) return;
@@ -1027,9 +1113,10 @@ async function setGameMode(stages) {
     if (!confirmRes.confirmed) return;
   }
 
+  const clientSync = getClientSyncForRequest();
   const json = await postFacilitatorAction(
     '/api/facilitator/set-mode',
-    { total_stages: stages, client_sync: buildClientSync() },
+    clientSync ? { total_stages: stages, client_sync: clientSync } : { total_stages: stages },
     'Gagal mengubah mode tahap'
   );
   if (!json) return;
@@ -1235,12 +1322,12 @@ let facilitatorPollTimeout = null;
 
 function scheduleFacilitatorPoll() {
   if (facilitatorPollTimeout) clearTimeout(facilitatorPollTimeout);
-  const baseInterval = facilitatorSseActive ? 3000 : 1200;
-  const jitter = Math.floor(Math.random() * 400);
+  const baseInterval = facilitatorSseActive ? 4000 : 750;
+  const jitter = Math.floor(Math.random() * 250);
 
   facilitatorPollTimeout = setTimeout(async () => {
     if (!document.hidden && !actionInFlight) {
-      if ((!facilitatorEventSource || facilitatorEventSource.readyState === EventSource.CLOSED) && (Date.now() - lastFacSseAttemptAt) > 15000) {
+      if ((!facilitatorEventSource || facilitatorEventSource.readyState === EventSource.CLOSED) && (Date.now() - lastFacSseAttemptAt) > 8000) {
         initFacilitatorRealtimeStream();
       }
       await fetchState();
@@ -1266,6 +1353,9 @@ function trapModalFocus(modal, e) {
 }
 
 window.addEventListener('DOMContentLoaded', async () => {
+  if (window.DanarakcaPixelSprites) {
+    window.DanarakcaPixelSprites.hydrateAssetIcons(document);
+  }
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
       if (!facilitatorInitialized) {

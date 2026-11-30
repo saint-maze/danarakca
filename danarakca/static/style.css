@@ -261,7 +261,73 @@ h1, h2, h3, h4, h5, strong, b, th {
 .up { color: var(--color-pulse); }
 .down { color: var(--color-loss); }
 
-/* Decorative Dot-Matrix Visual Motif (Hyperstudio DESIGN.md) */
+/* PixelFX Aurora Ambient Backdrop Layer (fit-to-scale below navbar) */
+.pixel-bg-stage {
+  position: fixed;
+  top: var(--pixel-bg-top, 0px);
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background-color: var(--color-obsidian);
+}
+
+.pixel-bg-canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  display: block;
+  image-rendering: -moz-crisp-edges;
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
+}
+
+.pixel-bg-scrim {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.pixel-bg-stage.is-hero .pixel-bg-canvas {
+  opacity: 0.82;
+}
+
+.pixel-bg-stage.is-hero .pixel-bg-scrim {
+  background:
+    linear-gradient(180deg, rgba(16, 16, 16, 0.14) 0%, rgba(16, 16, 16, 0.36) 58%, #101010 92%),
+    radial-gradient(ellipse 66% 74% at 24% 48%, rgba(16, 16, 16, 0.86) 0%, rgba(16, 16, 16, 0.64) 55%, rgba(16, 16, 16, 0.08) 100%);
+}
+
+.pixel-bg-stage.is-stars .pixel-bg-canvas {
+  opacity: 0.88;
+}
+
+.pixel-bg-stage.is-stars .pixel-bg-scrim {
+  background:
+    linear-gradient(180deg, rgba(16, 16, 16, 0.14) 0%, rgba(16, 16, 16, 0.30) 62%, #101010 94%),
+    radial-gradient(ellipse 62% 72% at 24% 48%, rgba(16, 16, 16, 0.86) 0%, rgba(16, 16, 16, 0.56) 54%, rgba(16, 16, 16, 0.06) 100%);
+}
+
+.pixel-bg-stage.is-app .pixel-bg-canvas {
+  opacity: 0.48;
+}
+
+.pixel-bg-stage.is-app .pixel-bg-scrim {
+  background: linear-gradient(180deg, rgba(16, 16, 16, 0.16) 0%, rgba(16, 16, 16, 0.68) 60%, #101010 92%);
+}
+
+@media (max-width: 1023px) {
+  .pixel-bg-stage.is-hero .pixel-bg-scrim {
+    background: linear-gradient(180deg, rgba(16, 16, 16, 0.70) 0%, rgba(16, 16, 16, 0.82) 52%, #101010 90%);
+  }
+}
+
+/* Decorative Dot-Matrix Visual Motif (Hyperstudio DESIGN.md fallback) */
 .dot-field {
   background-image: radial-gradient(rgba(243, 243, 243, 0.14) 1px, transparent 1.2px);
   background-size: 14px 14px;
@@ -360,4 +426,82 @@ input[type=range]:disabled::-webkit-slider-thumb {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+/* Pixel Sprite Icons & Team Avatar Picker */
+.pixel-sprite {
+  display: inline-block;
+  vertical-align: middle;
+  image-rendering: -moz-crisp-edges;
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
+  flex-shrink: 0;
+}
+
+.avatar-option {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 44px;
+  min-height: 62px;
+  padding: 8px 4px;
+  border-radius: 8px;
+  background: var(--color-carbon);
+  border: 1px solid var(--color-border-ui);
+  color: var(--color-smoke);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.avatar-option:hover {
+  border-color: var(--color-ash);
+  color: var(--color-chalk);
+}
+
+.avatar-option:focus-visible {
+  outline: 2px solid var(--color-signal-white);
+  outline-offset: 2px;
+}
+
+.avatar-option[aria-checked="true"] {
+  border-color: var(--color-pulse);
+  background: rgba(152, 255, 56, 0.08);
+  color: var(--color-chalk);
+}
+
+.avatar-frame {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  background: var(--color-obsidian);
+  border: 1px solid var(--color-graphite);
+  flex-shrink: 0;
+}
+
+/* 2-frame horizontal pixel weather sprite animation (CSS steps, reduced-motion safe) */
+.pixel-weather-frame {
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  overflow: hidden;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+.pixel-weather-strip {
+  display: block;
+  width: 200%;
+  height: 100%;
+  max-width: none;
+  animation: pixel-sprite-2f 1.2s steps(2, end) infinite;
+}
+
+@keyframes pixel-sprite-2f {
+  from { transform: translateX(0%); }
+  to { transform: translateX(-100%); }
 }

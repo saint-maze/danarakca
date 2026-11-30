@@ -14,6 +14,7 @@ let lastRenderedCardId = null;
 let lastRecentCardsHash = '';
 let lastLeaderboardHash = '';
 let lastChartsHash = '';
+let lastCelebratedSessionKey = null;
 let cachedQrUrl = null;
 let cachedQrHtml = null;
 let lastQrTrigger = null;
@@ -183,11 +184,35 @@ try {
 } catch (e) {}
 
 const BROADCAST_RETRY_EVENTS = new Set(['CARD_DRAWN', 'STAGE_ADVANCED', 'GAME_RESET']);
+let broadcastRosterTimer = null;
+
+function parseBroadcastStreamEvent(rawStr) {
+  const parsed = JSON.parse(rawStr);
+  if (parsed && parsed.event === 'message' && parsed.message) {
+    const msg = typeof parsed.message === 'string' ? JSON.parse(parsed.message) : parsed.message;
+    return { msg, sentAt: parsed.time };
+  }
+  return { msg: parsed, sentAt: undefined };
+}
 
 // Treat external SSE events strictly as wake-up triggers to fetch authoritative server state
 function handleBroadcastLiveEvent(msg, sentAtSec) {
   if (!msg || !msg.event) return;
+  if (msg.event === 'READY') {
+    const curVer = (gameState && gameState.state_version) || 0;
+    const curRound = (gameState && gameState.current_round) || 0;
+    if ((Number(msg.state_version) || 0) <= curVer && (Number(msg.current_round) || 0) <= curRound) return;
+  }
   if (sentAtSec && (Date.now() / 1000 - sentAtSec) > 60) return;
+
+  if (msg.event === 'ROSTER_UPDATED') {
+    if (broadcastRosterTimer) clearTimeout(broadcastRosterTimer);
+    broadcastRosterTimer = setTimeout(() => {
+      broadcastRosterTimer = null;
+      fetchState({ urgent: true });
+    }, 120);
+    return;
+  }
 
   if (msg.event === 'GAME_RESET') {
     lastRenderedCardId = null;
@@ -209,37 +234,53 @@ function handleBroadcastLiveEvent(msg, sentAtSec) {
 }
 
 let lastBroadcastSseAttemptAt = 0;
+let broadcastSseMode = 'local';
 
 function initRealtimeStream() {
   const channel = (gameState && gameState.live_channel) || LIVE_CHANNEL;
-  if (broadcastEventSource && broadcastEventSource.readyState !== EventSource.CLOSED) return;
+  const preferLocal = !(gameState && gameState.local_sse === false);
+  const targetMode = preferLocal ? 'local' : 'ntfy';
+  if (broadcastEventSource && broadcastSseMode === targetMode && broadcastEventSource.readyState !== EventSource.CLOSED) return;
   if (broadcastEventSource) {
     try { broadcastEventSource.close(); } catch (e) {}
   }
+  broadcastSseMode = targetMode;
   sseActive = false;
   sseErrors = 0;
   lastBroadcastSseAttemptAt = Date.now();
 
+  const streamUrl = targetMode === 'local'
+    ? '/api/events'
+    : `https://ntfy.sh/${channel}/sse?since=now`;
+
+  const onStreamMsg = (e) => {
+    try {
+      const { msg, sentAt } = parseBroadcastStreamEvent(e.data);
+      if (!msg || !msg.event) return;
+      handleBroadcastLiveEvent(msg, sentAt);
+    } catch (err) {
+      fetchState({ urgent: true, bust: true });
+    }
+  };
+
   try {
-    broadcastEventSource = new EventSource(`https://ntfy.sh/${channel}/sse?since=now`);
+    broadcastEventSource = new EventSource(streamUrl);
     broadcastEventSource.onopen = () => {
       sseActive = true;
       sseErrors = 0;
       setElementText('syncStatusText', 'Tersinkronisasi');
     };
-    broadcastEventSource.onmessage = (e) => {
-      try {
-        const raw = JSON.parse(e.data);
-        if (raw.event !== 'message' || !raw.message) return;
-        const msg = typeof raw.message === 'string' ? JSON.parse(raw.message) : raw.message;
-        handleBroadcastLiveEvent(msg, raw.time);
-      } catch (err) {
-        fetchState({ urgent: true, bust: true });
-      }
-    };
+    broadcastEventSource.addEventListener('state', onStreamMsg);
+    broadcastEventSource.onmessage = onStreamMsg;
     broadcastEventSource.onerror = () => {
       sseErrors++;
       sseActive = false;
+      if (broadcastSseMode === 'local' && gameState && gameState.local_sse === false) {
+        try { broadcastEventSource.close(); } catch (e) {}
+        broadcastEventSource = null;
+        initRealtimeStream();
+        return;
+      }
       if (broadcastEventSource && (broadcastEventSource.readyState === EventSource.CLOSED || sseErrors >= 2)) {
         try { broadcastEventSource.close(); } catch (e) {}
         broadcastEventSource = null;
@@ -287,6 +328,9 @@ function applyIncomingState(newState, force = false) {
 
   gameState = newState;
   setBroadcastError(null);
+  if (gameState.local_sse === false && broadcastSseMode === 'local') {
+    initRealtimeStream();
+  }
   setElementText('syncStatusText', sseActive ? 'Tersinkronisasi' : 'Polling Aktif');
   renderBroadcast();
 }
@@ -340,7 +384,7 @@ async function fetchState(arg = false) {
     if (opts.retryOnBehind && stillBehind && retryCount < 2) {
       broadcastRetryTimeout = setTimeout(() => {
         fetchState({ ...opts, retryBtn: null, urgent: true, bust: true, retryCount: retryCount + 1 });
-      }, retryCount === 0 ? 300 : 600);
+      }, retryCount === 0 ? 150 : 300);
     }
   } catch (err) {
     if (mySeq < latestBroadcastSeq) return;
@@ -359,12 +403,12 @@ async function fetchState(arg = false) {
 
 function scheduleBroadcastPoll() {
   if (broadcastPollTimeout) clearTimeout(broadcastPollTimeout);
-  const baseInterval = sseActive ? 3000 : 1000;
-  const jitter = Math.floor(Math.random() * 350);
+  const baseInterval = sseActive ? 4000 : 550;
+  const jitter = Math.floor(Math.random() * 200);
 
   broadcastPollTimeout = setTimeout(async () => {
     if (!document.hidden) {
-      if ((!broadcastEventSource || broadcastEventSource.readyState === EventSource.CLOSED) && (Date.now() - lastBroadcastSseAttemptAt) > 15000) {
+      if ((!broadcastEventSource || broadcastEventSource.readyState === EventSource.CLOSED) && (Date.now() - lastBroadcastSseAttemptAt) > 8000) {
         initRealtimeStream();
       }
       await fetchState();
@@ -455,17 +499,36 @@ function renderBroadcast() {
       const baseRet = assets.find(a => a.id === id)?.base_return || 0;
       setImpactUI(domKey, ret[id], baseRet, c[`return_${id}`]);
     }
+    if (window.DanarakcaPixelSprites) {
+      window.DanarakcaPixelSprites.hydrateWeatherBadgeEl(document.getElementById('cardWeatherBadge'), c, ret, false);
+    }
+    if (window.DanarakcaPixelBg) window.DanarakcaPixelBg.setCategory(c.category);
   } else {
     if (placeholder) placeholder.classList.remove('hidden');
     if (cardContent) {
       cardContent.classList.add('hidden');
       cardContent.classList.remove('flex');
     }
+    if (window.DanarakcaPixelSprites) {
+      window.DanarakcaPixelSprites.hydrateWeatherBadgeEl(document.getElementById('cardWeatherBadge'), null);
+    }
+    if (window.DanarakcaPixelBg) window.DanarakcaPixelBg.setCategory(null);
   }
 
   renderRecentCards();
   renderLeaderboard();
   updateCharts();
+
+  const isFinished = gameState.status === 'GAME_FINISHED' || gameState.status === 'FINISHED';
+  const sessKey = String(gameState.session_id || 1);
+  if (!isFinished) {
+    lastCelebratedSessionKey = null;
+  } else if (lastCelebratedSessionKey !== sessKey && !document.hidden) {
+    lastCelebratedSessionKey = sessKey;
+    if (window.DanarakcaPixelBg && typeof window.DanarakcaPixelBg.celebrate === 'function') {
+      window.DanarakcaPixelBg.celebrate();
+    }
+  }
 }
 
 function setImpactUI(assetKey, totalReturn, baseReturn, cardEffect) {
@@ -550,7 +613,7 @@ function renderLeaderboard() {
     list = gameState.leaderboard_top10;
   }
 
-  const hash = `${currentTab}:${gameState.session_id}:${gameState.current_round}:${list.map(p => `${p.code}-${p.current_value}-${p.current_rank}-${p.prev_rank}-${p.max_drawdown}`).join('|')}`;
+  const hash = `${currentTab}:${gameState.session_id}:${gameState.current_round}:${list.map(p => `${p.code}-${p.avatar || ''}-${p.current_value}-${p.current_rank}-${p.prev_rank}-${p.max_drawdown}`).join('|')}`;
   if (hash === lastLeaderboardHash) return;
   lastLeaderboardHash = hash;
 
@@ -565,6 +628,7 @@ function renderLeaderboard() {
     return;
   }
 
+  const sp = window.DanarakcaPixelSprites;
   tbody.innerHTML = list.map((p, idx) => {
     if (!p) return '';
     const rankNum = idx + 1;
@@ -586,13 +650,18 @@ function renderLeaderboard() {
     const returnColor = currentVal >= initial ? 'text-pulse' : 'text-loss';
     const mdd = p.max_drawdown != null ? p.max_drawdown : 0.0;
     const mddPct = (mdd * 100).toFixed(1).replace('.', ',') + '%';
+    const rankBadge = sp ? sp.renderLeaderboardBadgeHtml(rankNum, currentTab) : rankNum;
+    const avatarHtml = sp ? sp.renderAvatarBadgeHtml(p.avatar, p.code || p.name, 20) : '';
 
     return `
       <tr class="hover:bg-graphite/40 transition-colors">
-        <td class="py-2.5 px-1 text-center font-mono text-ash">${rankNum}</td>
+        <td class="py-2.5 px-1 text-center font-mono text-ash">${rankBadge}</td>
         <td class="py-2.5 px-1 text-center">${deltaHtml}</td>
         <td class="py-2.5 px-2">
-          <div class="text-chalk truncate max-w-[140px] sm:max-w-none">${escapeHtml(p.name || 'Peserta')}</div>
+          <div class="flex items-center gap-2 min-w-0">
+            ${avatarHtml}
+            <span class="text-chalk truncate max-w-[130px] sm:max-w-none">${escapeHtml(p.name || 'Peserta')}</span>
+          </div>
         </td>
         <td class="py-2.5 px-2 text-right font-mono text-chalk">${formatRupiah(currentVal)}</td>
         <td class="py-2.5 px-1 text-right font-mono ${returnColor}">${returnSign}</td>
@@ -774,6 +843,9 @@ document.addEventListener('click', (e) => {
 
 // Lifecycle Setup
 window.addEventListener('DOMContentLoaded', () => {
+  if (window.DanarakcaPixelSprites) {
+    window.DanarakcaPixelSprites.hydrateAssetIcons(document);
+  }
   initCharts();
   fetchState();
   initRealtimeStream();

@@ -72,7 +72,7 @@ class DanarakcaSecurityAndEngineTests(unittest.TestCase):
         src_data = os.path.join(DANARAKCA_DIR, 'data')
         shutil.copy2(os.path.join(src_data, 'cards.json'), os.path.join(self.tmp_dir, 'cards.json'))
         shutil.copy2(os.path.join(src_data, 'config.json'), os.path.join(self.tmp_dir, 'config.json'))
-        shutil.copy2(os.path.join(src_data, 'state.json'), os.path.join(self.tmp_dir, 'state.json'))
+        # Initialize clean isolated state in tmp_dir instead of copying mutable data/state.json
 
         self._orig_engine = server.engine
         self._orig_env = {k: os.environ.get(k) for k in (
@@ -893,6 +893,122 @@ class DanarakcaSecurityAndEngineTests(unittest.TestCase):
         for t in threads:
             t.join(timeout=10)
         self.assertEqual(errors, [])
+
+    def test_participant_avatar_persistence_and_sanitization(self):
+        # 1. Valid avatar persists through registration, token embedding, leaderboard & reset(preserve=True)
+        st_reg, _, reg_body = dispatch_request(
+            server.DanarakcaRequestHandler,
+            'POST',
+            '/api/participant/register',
+            body={'name': 'Tim Garuda Pixel', 'avatar': 'OWL'},
+        )
+        self.assertEqual(st_reg, 200)
+        reg_json = json.loads(reg_body.decode('utf-8'))
+        self.assertEqual(reg_json['data']['avatar'], 'owl')
+        tok = reg_json['participant_token']
+        payload = server.extract_participant_token({}, {'participant_token': tok})
+        self.assertEqual(payload.get('av'), 'owl')
+
+        lb = self.engine.get_leaderboard(limit=10)
+        garuda = next((row for row in lb if row['name'] == 'Tim Garuda Pixel'), None)
+        self.assertIsNotNone(garuda)
+        self.assertEqual(garuda['avatar'], 'owl')
+
+        # 2. Invalid/XSS avatar input falls back cleanly to deterministic AVATAR_IDS member
+        st_xss, _, xss_body = dispatch_request(
+            server.DanarakcaRequestHandler,
+            'POST',
+            '/api/participant/register',
+            body={'name': 'Tim XSS Guard', 'avatar': '<script>alert(1)</script>'},
+        )
+        self.assertEqual(st_xss, 200)
+        xss_avatar = json.loads(xss_body.decode('utf-8'))['data']['avatar']
+        self.assertIn(xss_avatar, self.engine.AVATAR_IDS)
+
+        # 3. Reset with preserve_participants=True retains selected avatars and refreshes token
+        self.engine.reset_game(preserve_participants=True)
+        preserved = self.engine.get_participant_snapshot('Tim Garuda Pixel')
+        self.assertIsNotNone(preserved)
+        self.assertEqual(preserved['avatar'], 'owl')
+
+        st_refresh, _, refresh_body = dispatch_request(
+            server.DanarakcaRequestHandler,
+            'POST',
+            '/api/player/sync',
+            headers={'X-Participant-Token': tok},
+            body={'name': 'Tim Garuda Pixel', 'avatar': 'owl'},
+        )
+        self.assertEqual(st_refresh, 200)
+        tok2 = json.loads(refresh_body.decode('utf-8'))['data'].get('participant_token') or tok
+
+        # 4. Sync re-attaches chosen avatar if another stateless worker missed the registration
+        code = preserved['code']
+        with self.engine.lock:
+            self.engine.state['participants'].pop(code, None)
+        st_sync, _, sync_body = dispatch_request(
+            server.DanarakcaRequestHandler,
+            'POST',
+            '/api/player/sync',
+            headers={'X-Participant-Token': tok2},
+            body={
+                'name': 'Tim Garuda Pixel',
+                'participant_sync': {
+                    'code': code,
+                    'name': 'Tim Garuda Pixel',
+                    'avatar': 'owl',
+                    'session_id': self.engine.state['session_id'],
+                    'allocations': {},
+                    'alloc_ts': {},
+                },
+            },
+        )
+        self.assertEqual(st_sync, 200)
+        sync_json = json.loads(sync_body.decode('utf-8'))['data']
+        self.assertEqual(sync_json['participant']['avatar'], 'owl')
+
+    def test_pre_draw_leaderboard_stability_and_local_sse(self):
+        # 1. Saving allocations before Round 1 is drawn must never shuffle Round 0 leaderboard order
+        self.engine.register_participant('Alpha')
+        self.engine.register_participant('Beta')
+        self.engine.register_participant('Gamma')
+        self.assertEqual([p['name'] for p in self.engine.get_leaderboard()], ['Alpha', 'Beta', 'Gamma'])
+
+        self.engine.submit_allocation('Gamma', 1, {'sukuk': 50, 'saham': 10, 'rdpu': 20, 'emas': 10, 'campuran': 10})
+        self.engine.submit_allocation('Beta', 1, {'sukuk': 10, 'saham': 60, 'rdpu': 10, 'emas': 10, 'campuran': 10})
+        lb_round0 = self.engine.get_leaderboard()
+        self.assertEqual([p['name'] for p in lb_round0], ['Alpha', 'Beta', 'Gamma'])
+        self.assertTrue(all(p['current_rank'] == p['prev_rank'] for p in lb_round0))
+
+        # 2. Local SSE subscriber receives CARD_DRAWN synchronously outside engine lock
+        sub_q = self.engine.register_live_subscriber()
+        try:
+            drawn = self.engine.draw_card()
+            frame = sub_q.get(timeout=0.5).decode('utf-8')
+            self.assertIn('event: state\n', frame)
+            payload = json.loads(frame.split('data: ', 1)[1].strip())
+            self.assertEqual(payload['event'], 'CARD_DRAWN')
+            self.assertEqual(payload['current_round'], 1)
+            self.assertEqual(payload['card']['id'], drawn['card_id'])
+        finally:
+            self.engine.unregister_live_subscriber(sub_q)
+
+        # 3. Pre-card Stage 2 submission must not reorder equal-value tied teams
+        for _ in range(9):
+            self.engine.draw_card()
+        self.engine.next_stage()
+        self.engine.register_participant('TieX')
+        self.engine.register_participant('TieY')
+        names_before = [p['name'] for p in self.engine.get_leaderboard()]
+        self.engine.submit_allocation('TieY', 2, {'sukuk': 40, 'saham': 20, 'rdpu': 20, 'emas': 10, 'campuran': 10})
+        names_after = [p['name'] for p in self.engine.get_leaderboard()]
+        self.assertEqual(names_after, names_before)
+
+        # 4. HEAD /api/events responds 200 text/event-stream and local_sse flag is exposed
+        st_ev, hdrs_ev, _ = dispatch_request(server.DanarakcaRequestHandler, 'HEAD', '/api/events')
+        self.assertEqual(st_ev, 200)
+        self.assertIn('text/event-stream', hdrs_ev.get('content-type', ''))
+        pub_state = self.engine.get_public_state(view='broadcast')
+        self.assertTrue(pub_state.get('local_sse'))
 
 
 if __name__ == '__main__':

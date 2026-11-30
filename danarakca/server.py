@@ -13,6 +13,7 @@ import base64
 import secrets
 import time
 import threading
+import queue
 from collections import deque
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -238,12 +239,13 @@ def check_admin_token(headers):
     return _same_username(payload.get('u', ''), expected_u)
 
 
-def make_participant_token(session_id, code, name, joined_at, nonce):
+def make_participant_token(session_id, code, name, joined_at, nonce, avatar=''):
     return _sign_payload({
         't': 'player',
         'sid': int(session_id or 1),
         'c': str(code),
         'n': str(name),
+        'av': str(avatar or ''),
         'j': int(joined_at or 0),
         'k': str(nonce or ''),
         'iat': int(time.time())
@@ -478,9 +480,10 @@ class DanarakcaRequestHandler(http.server.SimpleHTTPRequestHandler):
         parsed = self.get_effective_path()
         path = parsed.path
         if path.startswith('/api/'):
-            known = path in ('/api/state', '/api/leaderboard', '/api/cards', '/api/admin/verify', '/api/export') or path.startswith('/api/participant/')
+            known = path in ('/api/state', '/api/events', '/api/leaderboard', '/api/cards', '/api/admin/verify', '/api/export') or path.startswith('/api/participant/')
             self.send_response(200 if known else 404)
-            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            ctype = 'text/event-stream; charset=utf-8' if path == '/api/events' else 'application/json; charset=utf-8'
+            self.send_header('Content-Type', ctype)
             self.end_headers()
             return
         self._rewrite_static_alias(path)
@@ -498,6 +501,43 @@ class DanarakcaRequestHandler(http.server.SimpleHTTPRequestHandler):
                     min_version=engine._safe_int(query.get('min_version', ['0'])[0]),
                     min_round=engine._safe_int(query.get('min_round', ['0'])[0]),
                 )
+
+            if path == '/api/events':
+                if os.environ.get('VERCEL') == '1':
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                sub_queue = engine.register_live_subscriber()
+                try:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+                    self.send_header('Connection', 'close')
+                    self.send_header('X-Accel-Buffering', 'no')
+                    self.end_headers()
+                    with engine.lock:
+                        hello_payload = engine._build_live_payload_locked('READY')
+                    hello_bytes = f"event: state\ndata: {json.dumps(hello_payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode('utf-8')
+                    self.wfile.write(hello_bytes)
+                    self.wfile.flush()
+                    while True:
+                        try:
+                            chunk = sub_queue.get(timeout=10.0)
+                            # Coalesce backlog so reconnecting/busy tabs jump straight to latest event
+                            while True:
+                                try:
+                                    chunk = sub_queue.get_nowait()
+                                except queue.Empty:
+                                    break
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                        except queue.Empty:
+                            self.wfile.write(b': ping\n\n')
+                            self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+                    pass
+                finally:
+                    engine.unregister_live_subscriber(sub_queue)
+                return
 
             if path == '/api/state':
                 return self.send_raw_json(engine.get_public_state_response_bytes(view='broadcast'))
@@ -619,6 +659,7 @@ class DanarakcaRequestHandler(http.server.SimpleHTTPRequestHandler):
                     verified_p_sync['_token_session_id'] = int(p_token.get('sid', 0) or 0)
                     verified_p_sync['_token_joined_at'] = int(p_token.get('j', 0) or 0)
                     verified_p_sync['_token_name'] = p_token.get('n', req_name)
+                    verified_p_sync['_token_avatar'] = p_token.get('av', raw_p_sync.get('avatar', ''))
 
             if path.startswith('/api/') and not path.startswith('/api/admin/') and path != '/api/facilitator/reset' and (client_sync or verified_p_sync):
                 engine.sync_state(client_sync=client_sync, participant_sync=verified_p_sync)
@@ -659,11 +700,15 @@ class DanarakcaRequestHandler(http.server.SimpleHTTPRequestHandler):
                 name = engine.sanitize_name(body.get('name') or '')
                 if not name:
                     return self.send_error_json('Nama peserta / tim tidak boleh kosong', 400)
+                avatar = body.get('avatar')
                 try:
-                    p, pub_state, token_meta = engine.register_and_snapshot(name=name, token_payload=p_token)
+                    p, pub_state, token_meta = engine.register_and_snapshot(name=name, token_payload=p_token, avatar=avatar)
                 except PermissionError as pe:
                     return self.send_error_json(str(pe), 409)
                 token = make_participant_token(*token_meta)
+                engine.notify_local_subscribers('ROSTER_UPDATED', {
+                    'total_participants': pub_state.get('total_participants', 0),
+                })
                 return self.send_json({
                     'success': True,
                     'data': p,
@@ -763,6 +808,7 @@ class DanarakcaRequestHandler(http.server.SimpleHTTPRequestHandler):
                 elif path == '/api/facilitator/seed-mock-users':
                     count = int(body.get('count', 200))
                     total = engine.seed_mock_participants(count)
+                    engine.notify_local_subscribers('ROSTER_UPDATED', {'total_participants': total})
                     return self.send_json({'success': True, 'total_seeded': total, 'state': engine.get_public_state()})
 
                 else:
